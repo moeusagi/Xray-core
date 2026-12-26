@@ -237,6 +237,7 @@ func (s *Session) rebind(car *carrier) bool {
 		return false
 	}
 	s.reparent(car)
+	old.moved.Store(s.ID, s)
 	old.Unlock()
 	old.writeMutex.Unlock()
 	if x != nil {
@@ -266,6 +267,9 @@ func (s *Session) closeLocked(c *carrier, x *inboundFlow, failed, local bool) {
 		delete(c.sessions, s.ID)
 	}
 	if first {
+		if c.dedicated && len(c.sessions) == 0 && !c.Closed() {
+			c.cancel(nil)
+		}
 		s.dropSwitch()
 		if s.done != nil {
 			close(s.done)

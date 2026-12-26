@@ -96,19 +96,22 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 
 	s := &Session{
 		parent: w.carrier, phase: outputOpen,
-		ID: meta.SessionID, target: net.Destination{Network: meta.Target.Network},
+		ID: meta.SessionID, target: meta.Target,
 	}
 	s.flow = newInboundFlow(ctx, [8]byte{})
 	s.flow.binding = s
+	if w.switchEnabled && meta.Target.Network == net.Network_TCP {
+		if user, ok := switchUser(ctx); ok {
+			s.switchUser = user
+			s.switchOn.Store(true)
+		}
+	}
 	w.Lock()
 	admitted := w.admitLocked(s)
 	w.Unlock()
 	if !admitted {
 		s.flow.Interrupt()
 		return errors.New("failed to add new session")
-	}
-	if w.switchEnabled && meta.Target.Network == net.Network_TCP {
-		w.registerSwitch(ctx, s)
 	}
 	var output buf.Writer = s
 	if meta.Target.Network == net.Network_UDP {

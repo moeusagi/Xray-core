@@ -702,7 +702,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		if account.Flow != vless.XTS {
 			return errors.New("switch request requires flow " + vless.XTS)
 		}
-		return multiplex.AcceptSwitch(ctx, link)
+		return multiplex.AcceptSwitch(ctx, request.Destination(), link)
 	}
 
 	if err := dispatch.DispatchLink(ctx, request.Destination(), link); err != nil {

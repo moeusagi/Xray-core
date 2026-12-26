@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/proxy/vless"
 )
@@ -134,7 +135,6 @@ func (sw *clientSwitch) bindSend(raw buf.MultiBuffer, mux func(buf.MultiBuffer) 
 	sw.old = old
 	sw.switched = true
 	sw.mu.Unlock()
-	old.moved.Store(s.ID, s)
 	errors.LogDebug(sw.ctx, "switch session ", s.ID)
 	return sw.send(car, raw)
 }
@@ -211,31 +211,29 @@ func switchUser(ctx context.Context) ([16]byte, bool) {
 	return account.ID.UUID(), true
 }
 
-func (w *ServerWorker) registerSwitch(ctx context.Context, s *Session) {
-	user, ok := switchUser(ctx)
-	if !ok {
+func (s *Session) registerSwitch(c *carrier) {
+	if !s.switchOn.Load() {
 		return
 	}
-	s.switchUser = user
-	s.switchOn.Store(true)
-	key := switchKey{user, s.ID}
-	switchTable.Lock()
-	if switchTable.m[key] == nil {
-		switchTable.m[key] = s
+	live := func() bool {
+		c.RLock()
+		defer c.RUnlock()
+		return !c.Closed() && s.phase == outputOpen && c.sessions[s.ID] == s
 	}
+	if !live() {
+		return
+	}
+	key := switchKey{s.switchUser, s.ID}
+	switchTable.Lock()
+	switchTable.m[key] = s
 	switchTable.Unlock()
-	w.RLock()
-	live := !w.Closed() && s.phase == outputOpen
-	w.RUnlock()
-	if !live {
+	if !live() {
 		s.dropSwitch()
 	}
 }
 
 func (s *Session) dropSwitch() {
-	if !s.switchOn.CompareAndSwap(true, false) {
-		return
-	}
+	s.switchOn.Store(false)
 	key := switchKey{s.switchUser, s.ID}
 	switchTable.Lock()
 	if switchTable.m[key] == s {
@@ -244,7 +242,7 @@ func (s *Session) dropSwitch() {
 	switchTable.Unlock()
 }
 
-func AcceptSwitch(ctx context.Context, link *buf.Link) error {
+func AcceptSwitch(ctx context.Context, target net.Destination, link *buf.Link) error {
 	user, ok := switchUser(ctx)
 	if !ok {
 		return errors.New("switch connection without account")
@@ -260,14 +258,22 @@ func AcceptSwitch(ctx context.Context, link *buf.Link) error {
 	if meta.SessionStatus != SessionStatusKeep {
 		return errors.New("invalid switch frame")
 	}
+	key := switchKey{user, meta.SessionID}
 	switchTable.Lock()
-	s := switchTable.m[switchKey{user, meta.SessionID}]
+	s := switchTable.m[key]
+	if s != nil && (s.target.Network != target.Network || s.target.String() != target.String()) {
+		s = nil
+	}
+	if s != nil {
+		delete(switchTable.m, key)
+	}
 	switchTable.Unlock()
 	if s == nil {
 		return errors.New("no switch session ", meta.SessionID)
 	}
 	car := newCarrier(ctx, *link, switchIdle, false)
 	car.dedicated = true
+	old := s.owner()
 	if !s.rebind(car) {
 		car.Close()
 		return errors.New("failed to bind switch connection")
@@ -285,6 +291,7 @@ func AcceptSwitch(ctx context.Context, link *buf.Link) error {
 		car.serve(ctx, nil, reader)
 	}()
 	<-car.WaitClosed()
+	old.moved.Delete(s.ID)
 	return nil
 }
 

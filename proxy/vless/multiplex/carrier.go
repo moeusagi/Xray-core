@@ -265,10 +265,10 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 			if !data {
 				return nil
 			}
-			if !c.client {
-				c.unknownEnd(meta.SessionID)
-			} else if late, ok := c.moved.Load(meta.SessionID); ok {
+			if late, ok := c.moved.Load(meta.SessionID); ok {
 				target = late.(*Session)
+			} else if !c.client {
+				c.unknownEnd(meta.SessionID)
 			}
 		}
 	case SessionStatusEnd:
@@ -301,6 +301,7 @@ func (c *carrier) readFrame(ctx context.Context, meta *FrameMetadata, reader *bu
 			sw.ack()
 		}
 	} else if meta.Option.Has(OptionSwitch) && target.switchOn.Load() {
+		target.registerSwitch(c)
 		target.switchAck.Store(true)
 		go target.sendKeep()
 	}

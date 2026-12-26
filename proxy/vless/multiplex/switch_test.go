@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/uuid"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -252,7 +253,7 @@ func TestSwitchTLS13UplinkMovesToDedicatedLink(t *testing.T) {
 		}
 		dedicated.Add(1)
 		srv, cli := testCountingLinkPair(&carried)
-		go func() { accepted <- AcceptSwitch(serverCtx, srv) }()
+		go func() { accepted <- AcceptSwitch(serverCtx, dest, srv) }()
 		return ctx, cli, nil
 	})
 
@@ -404,7 +405,8 @@ func TestAcceptSwitchRejectsUnknownSession(t *testing.T) {
 	if err := cli.Writer.WriteMultiBuffer(buf.MultiBuffer{frame}); err != nil {
 		t.Fatal(err)
 	}
-	if err := AcceptSwitch(serverCtx, srv); err == nil {
+	target := net.TCPDestination(net.DomainAddress("example.com"), 443)
+	if err := AcceptSwitch(serverCtx, target, srv); err == nil {
 		t.Fatal("accepted a switch frame without a registered session")
 	}
 }
@@ -464,5 +466,219 @@ func TestSwitchReleaseClosesPreparedLink(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Dispatch did not finish")
+	}
+}
+
+type testFrame struct {
+	meta FrameMetadata
+	data string
+}
+
+func testFrameReader(r *buf.BufferedReader) <-chan testFrame {
+	ch := make(chan testFrame, 64)
+	go func() {
+		defer close(ch)
+		for {
+			var f testFrame
+			if err := f.meta.Unmarshal(r, false); err != nil {
+				return
+			}
+			if f.meta.Option.Has(OptionData) {
+				size, err := serial.ReadUint16(r)
+				if err != nil {
+					return
+				}
+				mb, err := r.ReadAtMost(int32(size))
+				if err != nil {
+					buf.ReleaseMulti(mb)
+					return
+				}
+				var sb strings.Builder
+				for _, b := range mb {
+					sb.Write(b.Bytes())
+				}
+				buf.ReleaseMulti(mb)
+				f.data = sb.String()
+			}
+			ch <- f
+		}
+	}()
+	return ch
+}
+
+func testNextData(t *testing.T, ch <-chan testFrame, want string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-ch:
+			if !ok {
+				t.Fatal("frame reader closed")
+			}
+			if f.data == want {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for %q", want)
+		}
+	}
+}
+
+func writeTestFrame(t *testing.T, w buf.Writer, meta FrameMetadata, data string) {
+	t.Helper()
+	b := buf.New()
+	if data != "" {
+		meta.Option.Set(OptionData)
+	}
+	if err := meta.WriteTo(b); err != nil {
+		t.Fatal(err)
+	}
+	if data != "" {
+		var size [2]byte
+		binary.BigEndian.PutUint16(size[:], uint16(len(data)))
+		if _, err := b.Write(size[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.WriteString(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSwitchServerRoutesLateFrames(t *testing.T) {
+	resetSwitchTable(t)
+	serverCtx := testServerContext(t, testUserID)
+	user, _ := switchUser(serverCtx)
+	target := net.TCPDestination(net.DomainAddress("example.com"), 443)
+	mux, mcli := testLinkPair()
+	t.Cleanup(func() {
+		common.Interrupt(mux.Reader)
+		common.Interrupt(mux.Writer)
+		common.Interrupt(mcli.Reader)
+		common.Interrupt(mcli.Writer)
+	})
+	w := NewSwitchServerWorker(serverCtx, testEchoDispatch, mux)
+	muxOut := testFrameReader(&buf.BufferedReader{Reader: mcli.Reader})
+
+	writeTestFrame(t, mcli.Writer, FrameMetadata{SessionID: 1, SessionStatus: SessionStatusNew, Target: target}, "a")
+	testNextData(t, muxOut, "a")
+	hint := FrameMetadata{SessionID: 1, SessionStatus: SessionStatusKeep}
+	hint.Option.Set(OptionSwitch)
+	writeTestFrame(t, mcli.Writer, hint, "b")
+	testNextData(t, muxOut, "b")
+	waitUntil(t, 5*time.Second, "switch registration", func() bool {
+		switchTable.Lock()
+		defer switchTable.Unlock()
+		return switchTable.m[switchKey{user, 1}] != nil
+	})
+
+	ded, dcli := testLinkPair()
+	t.Cleanup(func() {
+		common.Interrupt(ded.Reader)
+		common.Interrupt(ded.Writer)
+		common.Interrupt(dcli.Reader)
+		common.Interrupt(dcli.Writer)
+	})
+	writeTestFrame(t, dcli.Writer, FrameMetadata{SessionID: 1, SessionStatus: SessionStatusKeep}, "")
+	accepted := make(chan error, 1)
+	go func() { accepted <- AcceptSwitch(serverCtx, target, ded) }()
+	waitUntil(t, 5*time.Second, "switch bind", func() bool {
+		w.RLock()
+		_, live := w.sessions[1]
+		w.RUnlock()
+		return !live
+	})
+	dedOut := testFrameReader(&buf.BufferedReader{Reader: dcli.Reader})
+	writeTestFrame(t, mcli.Writer, FrameMetadata{SessionID: 1, SessionStatus: SessionStatusKeep}, "c")
+	testNextData(t, dedOut, "c")
+	writeTestFrame(t, dcli.Writer, FrameMetadata{SessionID: 1, SessionStatus: SessionStatusEnd}, "")
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("AcceptSwitch returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcceptSwitch did not finish")
+	}
+	switchTable.Lock()
+	left := len(switchTable.m)
+	switchTable.Unlock()
+	if left != 0 {
+		t.Fatalf("switch table kept %d entries", left)
+	}
+}
+
+func TestAcceptSwitchChecksTarget(t *testing.T) {
+	resetSwitchTable(t)
+	serverCtx := testServerContext(t, testUserID)
+	user, _ := switchUser(serverCtx)
+	target := net.TCPDestination(net.DomainAddress("example.com"), 443)
+	other := net.TCPDestination(net.DomainAddress("example.org"), 443)
+	muxSrv, muxCli := testLinkPair()
+	t.Cleanup(func() {
+		common.Interrupt(muxSrv.Reader)
+		common.Interrupt(muxSrv.Writer)
+		common.Interrupt(muxCli.Reader)
+		common.Interrupt(muxCli.Writer)
+	})
+	old := newCarrier(serverCtx, *muxSrv, time.Minute, false)
+	t.Cleanup(func() { old.cancel(nil) })
+	s := &Session{parent: old, phase: outputOpen, ID: 3, target: target, switchUser: user}
+	s.switchOn.Store(true)
+	old.Lock()
+	if !old.admitLocked(s) {
+		t.Fatal("failed to admit session")
+	}
+	old.Unlock()
+	switchTable.Lock()
+	switchTable.m[switchKey{user, 3}] = s
+	switchTable.Unlock()
+
+	keep := func() (*buf.Link, *buf.Link) {
+		srv, cli := testLinkPair()
+		t.Cleanup(func() {
+			common.Interrupt(srv.Reader)
+			common.Interrupt(srv.Writer)
+			common.Interrupt(cli.Reader)
+			common.Interrupt(cli.Writer)
+		})
+		writeTestFrame(t, cli.Writer, FrameMetadata{SessionID: 3, SessionStatus: SessionStatusKeep}, "")
+		return srv, cli
+	}
+
+	wrong, _ := keep()
+	if err := AcceptSwitch(serverCtx, other, wrong); err == nil {
+		t.Fatal("accepted a switch to the wrong target")
+	}
+	switchTable.Lock()
+	kept := switchTable.m[switchKey{user, 3}] == s
+	switchTable.Unlock()
+	if !kept {
+		t.Fatal("rejected switch consumed the session entry")
+	}
+
+	right, rcli := keep()
+	accepted := make(chan error, 1)
+	go func() { accepted <- AcceptSwitch(serverCtx, target, right) }()
+	waitUntil(t, 5*time.Second, "switch bind", func() bool {
+		return s.owner() != old
+	})
+	common.Interrupt(rcli.Writer)
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatalf("AcceptSwitch returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("AcceptSwitch did not finish")
+	}
+	switchTable.Lock()
+	left := len(switchTable.m)
+	switchTable.Unlock()
+	if left != 0 {
+		t.Fatalf("switch table kept %d entries", left)
 	}
 }
